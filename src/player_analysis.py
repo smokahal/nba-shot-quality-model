@@ -1,5 +1,8 @@
 import os
 import pickle
+import matplotlib
+matplotlib.use("Agg")  # headless: no display required for the CLI
+
 import pandas as pd
 
 from src.fetch_data import (
@@ -7,8 +10,9 @@ from src.fetch_data import (
     fetch_player_shots,
     fetch_play_by_play,
     fetch_player_defender_stats,
+    fetch_defended_shots,
 )
-from src.features import apply_encoders, infer_defender_pressure, add_score_margin
+from src.features import apply_encoders, assign_defender_pressure, add_score_margin
 from src.train import load_model
 from src.visualize import plot_shot_chart, plot_hexbin_chart, plot_zone_breakdown
 
@@ -16,15 +20,19 @@ SEASONS = ["2021-22", "2022-23", "2023-24"]
 
 
 def _build_filter(df, mode):
-    """Return a boolean mask based on the chosen analysis mode."""
+    """Return a boolean mask based on the chosen analysis mode, or None for 'all'."""
     if mode == "all":
-        return pd.Series([True] * len(df), index=df.index)
+        return None
     elif mode == "open":
         return df["defender_pressure"] == "open"
     elif mode == "contested":
         return df["defender_pressure"] == "contested"
     elif mode == "clutch":
-        return df["is_clutch"] == 1
+        base = df["is_clutch"] == 1
+        # Also require the game to be close (margin ≤5) using PBP score data when available
+        if "score_margin" in df.columns:
+            return base & (df["score_margin"].abs() <= 5)
+        return base
     elif mode == "close_game":
         return df.get("is_close_game", pd.Series([False] * len(df))).astype(bool)
     else:
@@ -78,11 +86,13 @@ def analyze_player(
     # Feature engineering
     X, shots_df = apply_encoders(shots_df, encoders)
 
-    # Infer defender pressure heuristic
-    shots_df = infer_defender_pressure(shots_df)
+    # Assign defender pressure using real CLOSE_DEF_DIST data, with heuristic fallback
+    print("Fetching defended shot data (DFGA) for defender distance...")
+    dfga_df = fetch_defended_shots(player_id, seasons, cache_dir)
+    shots_df = assign_defender_pressure(shots_df, dfga_df)
 
-    # Add score margin if mode requires it
-    needs_score = mode == "close_game"
+    # Add score margin if mode requires it (close_game needs exact margin; clutch needs it too)
+    needs_score = mode in ("close_game", "clutch")
     if needs_score:
         print("Fetching play-by-play for score margin (this may take a moment)...")
         game_ids = shots_df["GAME_ID"].unique().tolist()
@@ -106,7 +116,7 @@ def analyze_player(
 
     # Print defender stats (aggregate, from API)
     print(f"\nFetching defender proximity stats for {full_name}...")
-    defender_stats = fetch_player_defender_stats(player_id, seasons)
+    defender_stats = fetch_player_defender_stats(player_id, seasons, cache_dir)
     if defender_stats:
         print("\n  Aggregate shooting by closest defender distance:")
         print(f"  {'Range':<30} {'FGA':>6} {'FGM':>6} {'FG%':>7}")
@@ -115,11 +125,11 @@ def analyze_player(
             print(f"  {dist:<30} {stats['FGA']:>6} {stats['FGM']:>6} {stats['FG_PCT']:>7.1%}")
 
     # Print overall summary
-    subset = shots_df[filter_mask]
+    subset = shots_df if filter_mask is None else shots_df[filter_mask]
     if not subset.empty:
         xfg_all = model.predict_proba(X)[:, 1]
         shots_df["xFG"] = xfg_all
-        subset = shots_df[filter_mask]
+        subset = shots_df if filter_mask is None else shots_df[filter_mask]
         actual_fg = subset["SHOT_MADE_FLAG"].mean()
         avg_xfg = subset["xFG"].mean()
         print(f"\n  Filter: '{mode}' | Shots: {len(subset)}")
@@ -133,17 +143,30 @@ def analyze_player(
         "all": "All Shots",
         "open": "Open Shots",
         "contested": "Contested Shots",
-        "clutch": "Clutch Situations (Q4, ≤2 min)",
+        "clutch": "Clutch Situations (Q4, ≤2 min, margin ≤5)",
         "close_game": "Close Games (margin ≤5)",
     }.get(mode, mode)
     title = f"{full_name} | {season_label} | {mode_label}"
 
-    # Shot chart
+    # Shot chart — save to disk so the CLI works headlessly (web app uses return_fig)
     print(f"\nGenerating {chart_type} shot chart...")
-    if chart_type == "hexbin":
-        plot_hexbin_chart(shots_df, model, X, title, filter_mask=filter_mask)
-    else:
-        plot_shot_chart(shots_df, model, X, title, filter_mask=filter_mask)
+    out_dir = os.path.join("data", "output")
+    os.makedirs(out_dir, exist_ok=True)
+    slug = full_name.lower().replace(" ", "_").replace("'", "")
+    chart_path = os.path.join(out_dir, f"{slug}_{mode}_{chart_type}.png")
+    zone_path = os.path.join(out_dir, f"{slug}_{mode}_zones.png")
 
-    # Zone breakdown bar chart
-    plot_zone_breakdown(shots_df, model, X, full_name, filter_mask=filter_mask)
+    import matplotlib.pyplot as plt
+
+    chart_fn = plot_hexbin_chart if chart_type == "hexbin" else plot_shot_chart
+    chart_fig = chart_fn(shots_df, model, X, title, filter_mask=filter_mask, return_fig=True)
+    if chart_fig is not None:
+        chart_fig.savefig(chart_path, dpi=150, bbox_inches="tight")
+        plt.close(chart_fig)
+        print(f"  Saved shot chart -> {chart_path}")
+
+    zone_fig = plot_zone_breakdown(shots_df, model, X, full_name, filter_mask=filter_mask, return_fig=True)
+    if zone_fig is not None:
+        zone_fig.savefig(zone_path, dpi=150, bbox_inches="tight")
+        plt.close(zone_fig)
+        print(f"  Saved zone breakdown -> {zone_path}")

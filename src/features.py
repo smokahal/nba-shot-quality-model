@@ -197,6 +197,41 @@ def infer_defender_pressure(df):
     return df
 
 
+def assign_defender_pressure(shots_df, dfga_df=None):
+    """
+    Assign defender_pressure using real CLOSE_DEF_DIST from DFGA shot chart where available.
+    Threshold: < 4 feet -> 'contested', >= 4 feet -> 'open'.
+    Falls back to zone/action-type heuristic for shots without tracking data.
+    """
+    shots_df = shots_df.copy()
+
+    if dfga_df is not None and not dfga_df.empty and "CLOSE_DEF_DIST" in dfga_df.columns:
+        # Normalise join keys to the same string format
+        shots_df["GAME_ID"] = shots_df["GAME_ID"].astype(str).str.zfill(10)
+        shots_df["GAME_EVENT_ID"] = shots_df["GAME_EVENT_ID"].astype(str)
+
+        dfga_slim = dfga_df[["GAME_ID", "GAME_EVENT_ID", "CLOSE_DEF_DIST"]].copy()
+        dfga_slim["GAME_ID"] = dfga_slim["GAME_ID"].astype(str).str.zfill(10)
+        dfga_slim["GAME_EVENT_ID"] = dfga_slim["GAME_EVENT_ID"].astype(str)
+        dfga_slim = dfga_slim.drop_duplicates(subset=["GAME_ID", "GAME_EVENT_ID"])
+
+        shots_df = shots_df.merge(dfga_slim, on=["GAME_ID", "GAME_EVENT_ID"], how="left")
+
+        has_dist = shots_df["CLOSE_DEF_DIST"].notna()
+        shots_df.loc[has_dist & (shots_df["CLOSE_DEF_DIST"] < 4), "defender_pressure"] = "contested"
+        shots_df.loc[has_dist & (shots_df["CLOSE_DEF_DIST"] >= 4), "defender_pressure"] = "open"
+
+        # Fallback heuristic for shots without tracking data
+        no_dist = ~has_dist
+        if no_dist.any():
+            fallback = infer_defender_pressure(shots_df[no_dist].copy())
+            shots_df.loc[no_dist, "defender_pressure"] = fallback["defender_pressure"].values
+    else:
+        shots_df = infer_defender_pressure(shots_df)
+
+    return shots_df
+
+
 def add_score_margin(shots_df, pbp_df):
     """
     Join shots to play-by-play to get score margin at time of shot.
@@ -238,25 +273,41 @@ def add_score_margin(shots_df, pbp_df):
             continue
 
         for period, period_shots in shot_group.groupby("PERIOD"):
-            pbp_period = pbp_game[pbp_game["period"] == period].sort_values("clock_seconds")
+            pbp_period = pbp_game[pbp_game["period"] == period].copy()
             if pbp_period.empty:
+                period_shots = period_shots.copy()
                 period_shots["score_margin"] = 0
                 period_shots["is_close_game"] = False
                 merged_rows.append(period_shots)
                 continue
 
-            for idx, shot in period_shots.iterrows():
-                shot_secs = shot["shot_clock_seconds"]
-                # Find last PBP event before the shot
-                before = pbp_period[pbp_period["clock_seconds"] >= shot_secs]
-                if before.empty:
-                    margin = int(pbp_period.iloc[-1]["score_margin_home"])
-                else:
-                    margin = int(before.iloc[-1]["score_margin_home"])
+            # Sort ascending by clock_seconds (lower = later in the period).
+            # For each shot, find the most recent PBP event that happened BEFORE it:
+            # that means the smallest pbp clock_seconds that is still >= shot_clock_seconds
+            # (more time remaining = earlier in the period = before the shot).
+            pbp_sorted = (
+                pbp_period
+                .dropna(subset=["clock_seconds"])
+                .sort_values("clock_seconds")
+                [["clock_seconds", "score_margin_home"]]
+                .rename(columns={"clock_seconds": "pbp_clock_seconds"})
+            )
+            shots_sorted = period_shots.sort_values("shot_clock_seconds")
 
-                period_shots.at[idx, "score_margin"] = margin
-                period_shots.at[idx, "is_close_game"] = abs(margin) <= 5
+            # direction="forward": for each shot, pick smallest pbp_clock >= shot_clock
+            merged = pd.merge_asof(
+                shots_sorted,
+                pbp_sorted,
+                left_on="shot_clock_seconds",
+                right_on="pbp_clock_seconds",
+                direction="forward",
+            )
+            merged["score_margin"] = merged["score_margin_home"].fillna(0).astype(int)
+            merged["is_close_game"] = merged["score_margin"].abs() <= 5
+            merged_rows.append(merged)
 
-            merged_rows.append(period_shots)
-
+    if not merged_rows:
+        shots_df["score_margin"] = 0
+        shots_df["is_close_game"] = False
+        return shots_df
     return pd.concat(merged_rows, ignore_index=True)

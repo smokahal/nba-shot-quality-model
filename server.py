@@ -4,8 +4,9 @@ import matplotlib
 matplotlib.use("Agg")  # non-interactive backend — must be set before any other matplotlib import
 
 from flask import Flask, request, render_template_string
-from src.fetch_data import get_player_id, fetch_player_shots, fetch_play_by_play, fetch_player_defender_stats, search_players
-from src.features import apply_encoders, infer_defender_pressure, add_score_margin
+from src.fetch_data import get_player_id, fetch_player_shots, fetch_play_by_play, fetch_player_defender_stats, search_players, fetch_defended_shots
+from src.features import apply_encoders, assign_defender_pressure, add_score_margin
+from src.player_analysis import _build_filter
 from src.train import load_model
 from src.visualize import plot_shot_chart, plot_hexbin_chart, plot_zone_breakdown, fig_to_base64
 
@@ -331,20 +332,6 @@ HTML = """
 """
 
 
-def _build_filter(df, mode):
-    import pandas as pd
-    if mode == "all":
-        return None
-    elif mode == "open":
-        return df["defender_pressure"] == "open"
-    elif mode == "contested":
-        return df["defender_pressure"] == "contested"
-    elif mode == "clutch":
-        return df["is_clutch"] == 1
-    elif mode == "close_game":
-        return df.get("is_close_game", pd.Series([False] * len(df))).astype(bool)
-    return None
-
 
 @app.route("/search")
 def search():
@@ -384,9 +371,11 @@ def analyze():
             return render_template_string(HTML, **ctx)
 
         X, shots_df = apply_encoders(shots_df, encoders)
-        shots_df = infer_defender_pressure(shots_df)
 
-        if mode == "close_game":
+        dfga_df = fetch_defended_shots(player_id, SEASONS, CACHE_DIR)
+        shots_df = assign_defender_pressure(shots_df, dfga_df)
+
+        if mode in ("close_game", "clutch"):
             game_ids = shots_df["GAME_ID"].unique().tolist()
             pbp_df = fetch_play_by_play(game_ids, CACHE_DIR)
             if not pbp_df.empty:
@@ -405,7 +394,7 @@ def analyze():
 
         mode_label = {
             "all": "All Shots", "open": "Open Shots", "contested": "Contested Shots",
-            "clutch": "Clutch (Q4 ≤2 min)", "close_game": "Close Games (margin ≤5)",
+            "clutch": "Clutch (Q4 ≤2 min, margin ≤5)", "close_game": "Close Games (margin ≤5)",
         }.get(mode, mode)
         title = f"{full_name} | 2021–24 | {mode_label}"
 
@@ -422,7 +411,7 @@ def analyze():
         actual_fg = subset_final["SHOT_MADE_FLAG"].mean()
         avg_xfg = subset_final["xFG"].mean()
 
-        defender_stats = fetch_player_defender_stats(player_id, SEASONS)
+        defender_stats = fetch_player_defender_stats(player_id, SEASONS, CACHE_DIR)
 
         ctx.update(
             player=full_name,
